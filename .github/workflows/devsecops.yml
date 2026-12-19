@@ -1,0 +1,111 @@
+name: AliS DevSecOps Pipeline
+
+on:
+  push:
+    branches: ["main"]
+
+jobs:
+  build-and-secure:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: discovery-server
+
+    steps:
+      # 1. Checkout Source Code
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # 2. Set up Java 21
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+
+      # 3. Configure Maven Mirror (prevents HTTP 429 rate limits from Maven Central)
+      - name: Configure Maven Mirror
+        run: |
+          mkdir -p ~/.m2
+          cat << 'EOF' > ~/.m2/settings.xml
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+
+
+      - name: Verify Git Branch
+        run: |
+          echo "GitHub ref: $GITHUB_REF"
+          echo "Branch name: $GITHUB_REF_NAME"
+          git branch -a
+
+      # 4. Maven Build and SonarCloud SAST Scan
+      - name: SonarCloud SAST Scan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+        run: |
+          mvn -B clean verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+            -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
+            -Dsonar.organization="$SONAR_ORGANIZATION" \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.qualitygate.wait=true
+
+
+      # 5. Build Docker Container
+      - name: Build Container
+        run: |
+          docker build --pull --no-cache -t eureka_discovery_server:${{ github.sha }} .
+
+      # 6. Aqua Trivy Container Security Scan
+      - name: Aqua Security Trivy Scan
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: 'eureka_discovery_server:${{ github.sha }}'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+      # 7. Configure AWS Credentials
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 8. Login to Amazon ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 9. Tag Docker Image for ECR
+      - name: Tag Container Image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker tag eureka_discovery_server:${{ github.sha }} \
+            $ECR_REGISTRY/eureka_discovery_server:${{ github.sha }}
+
+      # 10. Push Docker Image to ECR
+      - name: Push Container Image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker push $ECR_REGISTRY/eureka_discovery_server:${{ github.sha }}
